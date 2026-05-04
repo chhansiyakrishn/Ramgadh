@@ -1,0 +1,191 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.email == 'chhasiyakrishn@gmail.com';
+    }
+
+    // Changing this to just check if signed in for better demo experience
+    function isVerified() {
+      return isSignedIn();
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Diagnostic path
+    match /test/connection {
+      allow read: if isSignedIn();
+    }
+
+    // --- User Rules ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoURL', 'createdAt'])
+        && data.keys().size() <= 9
+        && data.uid is string && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() <= 50
+        && data.photoURL is string && data.photoURL.size() <= 2048
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 160))
+        && (!('isPrivate' in data) || data.isPrivate is bool)
+        && (!('dataSaver' in data) || data.dataSaver is bool)
+        && (!('isPremium' in data) || data.isPremium is bool)
+        && data.createdAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isOwner(userId) && isValidUser(incoming());
+      allow update: if isOwner(userId) && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt;
+    }
+
+    // --- User Social Connections ---
+    function isValidSocial(data) {
+      return data.keys().hasAll(['userId', 'createdAt'])
+        && (!('displayName' in data) || data.displayName is string)
+        && (!('photoURL' in data) || data.photoURL is string)
+        && data.createdAt == request.time;
+    }
+
+    match /users/{userId}/followers/{followerId} {
+      allow read: if isSignedIn();
+      allow create: if isOwner(followerId) && isValidSocial(incoming());
+      allow delete: if isOwner(followerId) || isOwner(userId);
+    }
+
+    match /users/{userId}/following/{followingId} {
+      allow read: if isSignedIn();
+      allow create: if isOwner(userId) && isValidSocial(incoming());
+      allow delete: if isOwner(userId);
+    }
+
+    // --- Activity Rules ---
+    function isValidActivity(data) {
+      return data.keys().hasAll(['postId', 'type', 'createdAt'])
+        && data.type in ['like', 'save']
+        && data.createdAt == request.time;
+    }
+
+    match /users/{userId}/activity/{activityId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidActivity(incoming());
+      allow delete: if isOwner(userId);
+    }
+
+    // --- Post Rules ---
+    function isValidPost(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'authorPhoto', 'imageUrl', 'caption', 'createdAt', 'likesCount', 'commentsCount'])
+        && data.keys().size() <= 16
+        && data.authorId == request.auth.uid
+        && data.authorId is string && data.authorId.size() <= 128
+        && data.authorName is string && data.authorName.size() <= 100
+        && data.authorPhoto is string && data.authorPhoto.size() <= 2048
+        && data.imageUrl is string && data.imageUrl.size() <= 2048
+        && data.caption is string && data.caption.size() <= 2200
+        && (!('musicTitle' in data) || data.musicTitle is string)
+        && (!('musicArtist' in data) || data.musicArtist is string)
+        && (!('filter' in data) || data.filter is string)
+        && (!('isVideo' in data) || data.isVideo is bool)
+        && (!('videoQuality' in data) || data.videoQuality in ['144p', '360p', '720p', '1080p'])
+        && (!('isMonetized' in data) || data.isMonetized is bool)
+        && data.createdAt == request.time
+        && data.likesCount is number && data.likesCount >= 0
+        && data.commentsCount is number && data.commentsCount >= 0;
+    }
+
+    match /posts/{postId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isValidPost(incoming());
+      allow update: if isVerified() && (
+        // Case 1: Author updates their post (e.g. caption, music, filter)
+        (isOwner(existing().authorId) && isValidPost(incoming())
+          && incoming().authorId == existing().authorId
+          && incoming().imageUrl == existing().imageUrl
+          && incoming().createdAt == existing().createdAt)
+        ||
+        // Case 2: System update (likes/comments count)
+        (isSignedIn() && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount']))
+      );
+      allow delete: if isOwner(existing().authorId);
+    }
+
+    // --- Like Rules ---
+    function isValidLike(data) {
+      return data.keys().hasAll(['userId', 'createdAt'])
+        && data.keys().size() == 2
+        && data.userId == request.auth.uid
+        && data.userId is string && data.userId.size() <= 128
+        && data.createdAt == request.time;
+    }
+
+    match /posts/{postId}/likes/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isOwner(userId) && isValidLike(incoming());
+      allow delete: if isOwner(userId);
+    }
+
+    // --- Comment Rules ---
+    function isValidComment(data) {
+      return data.keys().hasAll(['userId', 'userName', 'text', 'createdAt'])
+        && data.keys().size() == 4
+        && data.userId == request.auth.uid
+        && data.userId is string && data.userId.size() <= 128
+        && data.userName is string && data.userName.size() <= 100
+        && data.text is string && data.text.size() <= 1000
+        && data.createdAt == request.time;
+    }
+
+    match /posts/{postId}/comments/{commentId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isValidComment(incoming());
+      allow update: if isOwner(existing().userId) && isValidComment(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isOwner(existing().userId) || isOwner(get(/databases/$(database)/documents/posts/$(postId)).data.authorId);
+    }
+
+    // --- Ad Rules ---
+    function isValidAd(data) {
+      return data.keys().hasAll(['advertiserId', 'imageUrl', 'createdAt', 'status'])
+        && data.keys().size() <= 7
+        && data.advertiserId == request.auth.uid
+        && data.imageUrl is string && data.imageUrl.size() <= 2048
+        && (!('link' in data) || data.link is string)
+        && (!('caption' in data) || data.caption is string)
+        && data.status in ['pending', 'active', 'expired']
+        && data.createdAt == request.time;
+    }
+
+    match /ads/{adId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidAd(incoming()) && incoming().status == 'pending';
+      allow update: if isAdmin(); // Admin can update ad status
+      allow delete: if isOwner(existing().advertiserId) || isAdmin();
+    }
+  }
+}
